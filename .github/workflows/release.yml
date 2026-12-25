@@ -1,0 +1,132 @@
+name: Publish stable release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable semantic version to publish, for example 4.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'fredrikgrill/grillad-cabin-releases'
+    runs-on: windows-latest
+    steps:
+      - name: Resolve stable version
+        id: version
+        shell: pwsh
+        run: |
+          $raw = '${{ github.event_name }}' -eq 'workflow_dispatch' ? '${{ inputs.version }}' : '${{ github.ref_name }}'
+          $version = $raw.Trim().TrimStart('v')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Only stable semantic versions can be published. Refusing '$raw'."
+          }
+          if ('${{ github.event_name }}' -eq 'push' -and '${{ github.ref_name }}' -ne "v$version") {
+            throw "Release tags must be vMAJOR.MINOR.PATCH."
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Check out private Origin source
+        shell: pwsh
+        env:
+          ORIGIN_SOURCE_TOKEN: ${{ secrets.ORIGIN_SOURCE_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ORIGIN_SOURCE_TOKEN)) {
+            throw "ORIGIN_SOURCE_TOKEN is required to read the private Origin source. Do not put this token in the application."
+          }
+          $version = '${{ steps.version.outputs.version }}'
+          git clone --depth 1 --branch "v$version" "https://x-access-token:${env:ORIGIN_SOURCE_TOKEN}@origin.cursor.com/git/fredrik-grill/grillad-cabin.git" source
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path source/GrilladCabin.slnx)) {
+            throw "The private source tag v$version could not be checked out."
+          }
+
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Run tests
+        shell: pwsh
+        working-directory: source
+        run: dotnet test GrilladCabin.slnx -c Release --nologo
+
+      - name: Build installer
+        shell: pwsh
+        working-directory: source
+        run: |
+          python -m pip install pillow
+          python scripts/build-icons.py
+          cd frontend
+          npm ci
+          npm run build
+          cd ..
+          dotnet publish src/GrilladCabin.Api/GrilladCabin.Api.csproj -c Release -r win-x64 --self-contained true -o dist/app/backend
+          dotnet publish src/GrilladCabin.Launcher/GrilladCabin.Launcher.csproj -c Release -r win-x64 --self-contained true -o dist/app
+          Copy-Item assets/branding/grillad-cabin.ico dist/app/grillad-cabin.ico -Force
+          Copy-Item src/GrilladCabin.Launcher/update-feed.json dist/app/update-feed.json -Force
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DMyAppVersion=${{ steps.version.outputs.version }} installer/GrilladCabin.iss
+
+      - name: Write checksum and release notes
+        shell: pwsh
+        working-directory: source
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $setup = 'dist/GrilladCabinSetup.exe'
+          if (-not (Test-Path $setup)) { throw 'GrilladCabinSetup.exe was not built.' }
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash
+          Set-Content -Path dist/GrilladCabinSetup.exe.sha256 -Value "$hash  GrilladCabinSetup.exe"
+          @"
+          {
+            "version": "$version",
+            "channel": "stable",
+            "installer": "GrilladCabinSetup.exe",
+            "sha256": "$hash"
+          }
+          "@ | Set-Content dist/release-metadata.json
+          $notes = @"
+          # GRILLAD CABIN $version
+
+          Stable Windows installer for Grillad Cabin.
+
+          - Installer: GrilladCabinSetup.exe
+          - SHA-256: $hash
+          - Source repository remains private.
+          - This release does not include application source or secrets.
+          "@
+          Set-Content -Path dist/release-notes.md -Value $notes
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          gh release create "v$version" `
+            dist/GrilladCabinSetup.exe `
+            dist/GrilladCabinSetup.exe.sha256 `
+            dist/release-metadata.json `
+            --repo fredrikgrill/grillad-cabin-releases `
+            --title "GRILLAD CABIN $version" `
+            --notes-file dist/release-notes.md
