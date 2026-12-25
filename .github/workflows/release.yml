@@ -33,18 +33,89 @@ jobs:
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Check out private Origin source
+      - name: Mint Origin installation token and clone private tag
         shell: pwsh
         env:
-          ORIGIN_SOURCE_TOKEN: ${{ secrets.ORIGIN_SOURCE_TOKEN }}
+          ORIGIN_APP_ID: ${{ secrets.ORIGIN_APP_ID }}
+          ORIGIN_INSTALLATION_ID: ${{ secrets.ORIGIN_INSTALLATION_ID }}
+          ORIGIN_APP_PRIVATE_KEY: ${{ secrets.ORIGIN_APP_PRIVATE_KEY }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:ORIGIN_SOURCE_TOKEN)) {
-            throw "ORIGIN_SOURCE_TOKEN is required to read the private Origin source. Do not put this token in the application."
+          $ErrorActionPreference = 'Stop'
+          function ConvertTo-Base64Url([byte[]]$Bytes) {
+            [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
           }
-          $version = '${{ steps.version.outputs.version }}'
-          git clone --depth 1 --branch "v$version" "https://x-access-token:${env:ORIGIN_SOURCE_TOKEN}@origin.cursor.com/git/fredrik-grill/grillad-cabin.git" source
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path source/GrilladCabin.slnx)) {
-            throw "The private source tag v$version could not be checked out."
+          function Get-OpenSslPath {
+            $candidates = @(
+              'C:\Program Files\Git\usr\bin\openssl.exe',
+              'C:\Program Files\OpenSSL-Win64\bin\openssl.exe'
+            )
+            $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $found) { throw 'OpenSSL was not found on the Windows runner.' }
+            return $found
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:ORIGIN_APP_ID) -or
+              [string]::IsNullOrWhiteSpace($env:ORIGIN_INSTALLATION_ID) -or
+              [string]::IsNullOrWhiteSpace($env:ORIGIN_APP_PRIVATE_KEY)) {
+            throw 'ORIGIN_APP_ID, ORIGIN_INSTALLATION_ID, and ORIGIN_APP_PRIVATE_KEY must be set as GitHub Actions secrets.'
+          }
+
+          $openssl = Get-OpenSslPath
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $keyFile = Join-Path $env:RUNNER_TEMP 'origin-app-private.pem'
+          $pubFile = Join-Path $env:RUNNER_TEMP 'origin-app-public.der'
+          $inputFile = Join-Path $env:RUNNER_TEMP 'origin-jwt-input.txt'
+          $sigFile = Join-Path $env:RUNNER_TEMP 'origin-jwt-signature.bin'
+          try {
+            Set-Content -Path $keyFile -Value $env:ORIGIN_APP_PRIVATE_KEY -Encoding ascii
+            & $openssl pkey -in $keyFile -pubout -outform DER -out $pubFile
+            if ($LASTEXITCODE -ne 0) { throw 'The Origin app public key could not be derived.' }
+            $kid = ConvertTo-Base64Url ([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($pubFile)))
+            $header = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes(('{"alg":"EdDSA","kid":"' + $kid + '","typ":"JWT"}')))
+            $claims = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes(('{"iss":"' + $env:ORIGIN_APP_ID + '","aud":"origin-apps","iat":' + $now + ',"exp":' + ($now + 300) + '}')))
+            $signingInput = "$header.$claims"
+            Set-Content -Path $inputFile -Value $signingInput -NoNewline -Encoding ascii
+            & $openssl pkeyutl -sign -rawin -in $inputFile -inkey $keyFile -out $sigFile
+            if ($LASTEXITCODE -ne 0) { throw 'The Origin app JWT could not be signed.' }
+            $signature = ConvertTo-Base64Url ([IO.File]::ReadAllBytes($sigFile))
+            $appJwt = "$signingInput.$signature"
+            Write-Output "::add-mask::$appJwt"
+
+            $body = @{
+              scopes = @('repository:contents:read')
+              repositoryIds = @('r_01man35kqqemp93c7qdatn2r7c')
+            } | ConvertTo-Json -Compress
+            $tokenResponse = Invoke-RestMethod -Method Post `
+              -Uri "https://api.cursor.com/v1/origin/app/installations/$($env:ORIGIN_INSTALLATION_ID)/access_tokens" `
+              -Headers @{ Authorization = "Bearer $appJwt"; Accept = 'application/json' } `
+              -ContentType 'application/json' `
+              -Body $body
+            $installationToken = [string]$tokenResponse.token
+            if ([string]::IsNullOrWhiteSpace($installationToken) -or -not $installationToken.StartsWith('oit_')) {
+              throw 'Origin did not return an installation access token.'
+            }
+            Write-Output "::add-mask::$installationToken"
+
+            $version = '${{ steps.version.outputs.version }}'
+            $env:GIT_TERMINAL_PROMPT = '0'
+            git -c credential.helper="!f() { echo username=x-access-token; echo password=${installationToken}; }; f" `
+              clone --depth 1 --branch "v$version" 'https://origin.cursor.com/fredrik-grill/grillad-cabin.git' source
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path source/GrilladCabin.slnx)) {
+              throw "The private source tag v$version could not be checked out."
+            }
+            git -C source remote set-url origin 'https://origin.cursor.com/fredrik-grill/grillad-cabin.git'
+            $remote = git -C source remote get-url origin
+            if ($remote -match 'x-access-token|oit_') {
+              throw 'The Origin credential was not removed from the git remote.'
+            }
+          }
+          finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $inputFile, $keyFile, $pubFile, $sigFile
+            $kid = $null
+            $appJwt = $null
+            $installationToken = $null
+            $env:GIT_TERMINAL_PROMPT = $null
+            $env:ORIGIN_APP_PRIVATE_KEY = $null
           }
 
       - name: Install .NET 10

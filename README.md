@@ -13,4 +13,6 @@ Each stable GitHub Release contains:
 
 The installed app checks `https://api.github.com/repos/fredrikgrill/grillad-cabin-releases/releases/latest` with no token.
 
+The workflow reads the private source with a short-lived Origin installation token. It does not store that token. The required GitHub Actions secrets are `ORIGIN_APP_ID`, `ORIGIN_INSTALLATION_ID`, and `ORIGIN_APP_PRIVATE_KEY`.
+
 Do not publish ordinary development commits. Only stable `vMAJOR.MINOR.PATCH` tags, or the manual workflow with a stable version, may publish a release.
